@@ -19,15 +19,15 @@ import java.util.UUID
  * Conexión sencilla con el Bangle.js 2 por Bluetooth LE.
  *
  * El reloj ofrece el servicio "Nordic UART": escribimos comandos de JavaScript
- * en RX y el reloj contesta por TX (notificaciones). Para probar la conexión
- * le pedimos el nivel de batería.
+ * en RX y el reloj contesta por TX (notificaciones). Cada línea que contesta
+ * el reloj se pasa a onLine.
  */
 @SuppressLint("MissingPermission") // Los permisos se piden en MainActivity antes de llamar a connect()
 @Suppress("DEPRECATION") // API antiguas para que funcione también en Android 12 (API 31-32)
 class BangleConnection(
     context: Context,
     private val onStatus: (String) -> Unit,
-    private val onResponse: (String) -> Unit
+    private val onLine: (String) -> Unit
 ) {
     private val appContext = context.applicationContext
     private val adapter = appContext.getSystemService(BluetoothManager::class.java).adapter
@@ -60,6 +60,7 @@ class BangleConnection(
 
     fun disconnect() {
         stopScan()
+        pendingChunks.clear()
         gatt?.close()
         gatt = null
     }
@@ -112,9 +113,18 @@ class BangleConnection(
         }
 
         override fun onDescriptorWrite(g: BluetoothGatt, d: BluetoothGattDescriptor, st: Int) {
-            status("Conectado")
-            // \u0010 al principio = el reloj no repite el comando (sin eco)
-            send(g, "\u0010Bluetooth.println(E.getBattery())\n")
+            mainHandler.post {
+                onStatus("Conectado")
+                send(BangleCommands.BATERIA)
+            }
+        }
+
+        override fun onCharacteristicWrite(g: BluetoothGatt, c: BluetoothGattCharacteristic, st: Int) {
+            // Callback en hilo de Bluetooth: pasamos al principal, donde vive la cola
+            mainHandler.post {
+                pendingChunks.removeFirstOrNull()
+                writeNextChunk()
+            }
         }
 
         override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic) {
@@ -123,16 +133,33 @@ class BangleConnection(
             while (buffer.contains('\n')) {
                 val line = buffer.substring(0, buffer.indexOf('\n')).trim()
                 buffer.delete(0, buffer.indexOf('\n') + 1)
-                if (line.isNotEmpty() && line != ">") {
-                    mainHandler.post { onResponse("Batería: $line %") }
-                }
+                if (line.isNotEmpty()) mainHandler.post { onLine(line) }
             }
         }
     }
 
-    private fun send(g: BluetoothGatt, text: String) {
-        val rx = g.getService(UART_SERVICE)?.getCharacteristic(UART_RX) ?: return
-        rx.value = text.toByteArray()
+    // Sin ajustar el MTU, cada escritura BLE admite como máximo 20 bytes:
+    // los comandos se trocean y se envía un trozo cada vez que el anterior termina.
+    private val pendingChunks = ArrayDeque<ByteArray>()
+
+    /** Envía un comando al reloj. Devuelve false si no está conectado. */
+    fun send(text: String): Boolean {
+        if (gatt == null) return false
+        val bytes = text.toByteArray()
+        val empty = pendingChunks.isEmpty()
+        for (i in bytes.indices step 20) {
+            pendingChunks.addLast(bytes.copyOfRange(i, minOf(i + 20, bytes.size)))
+        }
+        if (empty) writeNextChunk()
+        return true
+    }
+
+    private fun writeNextChunk() {
+        val g = gatt ?: return pendingChunks.clear()
+        val chunk = pendingChunks.firstOrNull() ?: return
+        val rx = g.getService(UART_SERVICE)?.getCharacteristic(UART_RX) ?: return pendingChunks.clear()
+        rx.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+        rx.value = chunk
         g.writeCharacteristic(rx)
     }
 
